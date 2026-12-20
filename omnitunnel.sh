@@ -20,7 +20,7 @@
 # /etc/icmptun install (this tool never reads, edits or deletes that).
 set -euo pipefail
 
-VERSION="2.13.0"
+VERSION="2.13.1"
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
 
@@ -1421,10 +1421,40 @@ peer_ssh() { local h="$1"; shift; _peer_creds "$h"; _proxy_opts; _port_opts
         sshpass -p "$PEER_PASS" ssh "${SSH_OPTS[@]}" ${PORT_OPT_SSH[@]+"${PORT_OPT_SSH[@]}"} ${PROXY_OPTS[@]+"${PROXY_OPTS[@]}"} "$PEER_USER@$h" "$@"
     else ssh "${SSH_OPTS[@]}" ${PORT_OPT_SSH[@]+"${PORT_OPT_SSH[@]}"} ${PROXY_OPTS[@]+"${PROXY_OPTS[@]}"} "$PEER_USER@$h" "$@"; fi
 }
-peer_scp() { local h="$1" s="$2" d="$3"; _peer_creds "$h"; _proxy_opts; _port_opts
+peer_scp_raw() { local h="$1" s="$2" d="$3"; _peer_creds "$h"; _proxy_opts; _port_opts
     if [[ -n "$PEER_PASS" ]] && command -v sshpass >/dev/null; then
         sshpass -p "$PEER_PASS" scp "${SSH_OPTS[@]}" ${PORT_OPT_SCP[@]+"${PORT_OPT_SCP[@]}"} ${PROXY_OPTS[@]+"${PROXY_OPTS[@]}"} "$s" "$PEER_USER@$h:$d"
     else scp "${SSH_OPTS[@]}" ${PORT_OPT_SCP[@]+"${PORT_OPT_SCP[@]}"} ${PROXY_OPTS[@]+"${PROXY_OPTS[@]}"} "$s" "$PEER_USER@$h:$d"; fi
+}
+
+# Shared by benchmark and provisioning. Never write directly over a working asset.
+peer_scp() {
+    local h="$1" s="$2" d="$3" digest reply
+    [[ "$d" =~ ^/opt/omnitunnel/(omnitunnel\.sh|bin/(omnitun|hysteria)-(amd64|arm64))$ ]] || return 1
+    [[ -s "$s" ]] || { warn "Missing or empty file: $s" >&2; return 1; }
+    digest=$(sha256sum < "$s") || return 1
+    digest=${digest%% *}
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+    reply=$(peer_ssh "$h" "set -e
+        command -v sha256sum >/dev/null
+        if [ -f '$d' ] && [ ! -L '$d' ] && printf '%s  %s\\n' '$digest' '$d' | sha256sum -c --status; then
+            echo unchanged
+        else
+            mktemp '$d.part.XXXXXXXXXX'
+        fi") || { warn "SSH checksum check failed for $h:$d" >&2; return 1; }
+    if [[ "$reply" == unchanged ]]; then
+        info "  ${d##*/} unchanged on $h, skipping SCP" >&2
+        return 0
+    fi
+    [[ "$reply" == "$d.part."* && "${reply#"$d.part."}" =~ ^[a-zA-Z0-9]{10}$ ]] || return 1
+    if peer_scp_raw "$h" "$s" "$reply" &&
+        peer_ssh "$h" "printf '%s  %s\\n' '$digest' '$reply' | sha256sum -c --status &&
+            chmod 0755 '$reply' && mv -fT -- '$reply' '$d'"; then
+        return 0
+    fi
+    peer_ssh "$h" "rm -f -- '$reply'" >/dev/null 2>&1 || true
+    warn "Transfer or verification failed for $h:$d" >&2
+    return 1
 }
 
 # dotted-version compare: succeeds (0) only if $1 is strictly newer than $2
@@ -1462,18 +1492,18 @@ provision_peer() {
     case "$parch" in x86_64|amd64) parch=amd64;; aarch64|arm64) parch=arm64;; *) die "peer $h has unsupported CPU: $parch";; esac
     info "  far side is $parch; deploying engine + manager to $h ..."
     peer_ssh "$h" "mkdir -p /opt/omnitunnel/bin"
-    peer_scp "$h" "$SCRIPT_PATH" "/opt/omnitunnel/omnitunnel.sh"
+    peer_scp "$h" "$SCRIPT_PATH" "/opt/omnitunnel/omnitunnel.sh" || die "Peer deployment failed"
     peer_ssh "$h" "chmod +x /opt/omnitunnel/omnitunnel.sh"
     if type_is_hysteria "$t"; then
         local hbin; hbin="$(hy_local_bin "$parch" || true)"
         [[ -n "$hbin" ]] || die "no hysteria-$parch binary to send to peer"
-        peer_scp "$h" "$hbin" "/opt/omnitunnel/bin/hysteria-$parch"
+        peer_scp "$h" "$hbin" "/opt/omnitunnel/bin/hysteria-$parch" || die "Peer deployment failed"
         peer_ssh "$h" "chmod +x /opt/omnitunnel/bin/hysteria-$parch; install -m0755 /opt/omnitunnel/bin/hysteria-$parch /usr/local/bin/hysteria"
     else
         local pbin=""
         for d in "$ASSET_DIR/bin" "$SCRIPT_DIR/bin"; do [[ -f "$d/omnitun-$parch" ]] && pbin="$d/omnitun-$parch" && break; done
         [[ -n "$pbin" ]] || die "no omnitun-$parch binary to send to peer"
-        peer_scp "$h" "$pbin" "/opt/omnitunnel/bin/omnitun-$parch"
+        peer_scp "$h" "$pbin" "/opt/omnitunnel/bin/omnitun-$parch" || die "Peer deployment failed"
         peer_ssh "$h" "chmod +x /opt/omnitunnel/bin/omnitun-$parch; install -m0755 /opt/omnitunnel/bin/omnitun-$parch /usr/local/bin/omnitun"
     fi
     peer_ssh "$h" "OMNITUN_ASSETS=/opt/omnitunnel /opt/omnitunnel/omnitunnel.sh _peercreate '$name' '$t' server '$plip' '$prip' '$port' '$key' '$pta' '$ppa' '$shape' '$nc' '$imode'"
@@ -1878,12 +1908,12 @@ bench_run() {
     local pbin=""; for d in "$ASSET_DIR/bin" "$SCRIPT_DIR/bin"; do [[ -f "$d/omnitun-$parch" ]] && pbin="$d/omnitun-$parch"; done
     info "Deploying suite to $fhost ($parch)..."
     peer_ssh "$fhost" "mkdir -p /opt/omnitunnel/bin" || die "cannot reach $fhost"
-    peer_scp "$fhost" "$pbin" "/opt/omnitunnel/bin/omnitun-$parch"
-    peer_scp "$fhost" "$SCRIPT_PATH" "/opt/omnitunnel/omnitunnel.sh"
+    peer_scp "$fhost" "$pbin" "/opt/omnitunnel/bin/omnitun-$parch" || die "Peer deployment failed"
+    peer_scp "$fhost" "$SCRIPT_PATH" "/opt/omnitunnel/omnitunnel.sh" || die "Peer deployment failed"
     peer_ssh "$fhost" "chmod +x /opt/omnitunnel/omnitunnel.sh; install -m0755 /opt/omnitunnel/bin/omnitun-$parch /usr/local/bin/omnitun" >/dev/null 2>&1 || true
     # hysteria engine for the far side too (so its bench server can come up)
     local hbin; hbin="$(hy_local_bin "$parch" || true)"
-    [[ -n "$hbin" ]] && { peer_scp "$fhost" "$hbin" "/opt/omnitunnel/bin/hysteria-$parch"; peer_ssh "$fhost" "chmod +x /opt/omnitunnel/bin/hysteria-$parch; install -m0755 /opt/omnitunnel/bin/hysteria-$parch /usr/local/bin/hysteria" >/dev/null 2>&1 || true; }
+    [[ -n "$hbin" ]] && { peer_scp "$fhost" "$hbin" "/opt/omnitunnel/bin/hysteria-$parch" || die "Hysteria transfer failed"; peer_ssh "$fhost" "chmod +x /opt/omnitunnel/bin/hysteria-$parch; install -m0755 /opt/omnitunnel/bin/hysteria-$parch /usr/local/bin/hysteria" >/dev/null 2>&1 || true; }
     # bring up (and verify) the iperf3 measurement server on the foreign
     info "Starting measurement server on $fhost ..."
     if ! bench_ensure_iperf "$fhost"; then
