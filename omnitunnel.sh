@@ -20,7 +20,7 @@
 # /etc/icmptun install (this tool never reads, edits or deletes that).
 set -euo pipefail
 
-VERSION="2.13.1"
+VERSION="2.13.2"
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
 
@@ -1384,12 +1384,28 @@ _peer_creds() {
 # Safe here because every caller is sequential - the script this idea came from
 # hit silent failures only when it fired several calls at one socket in parallel.
 SSH_MUX_DIR="${TMPDIR:-/tmp}/omnitunnel-ssh"
-SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3
-          -o ControlMaster=auto -o "ControlPath=$SSH_MUX_DIR/%r@%h:%p" -o ControlPersist=180)
-mkdir -p "$SSH_MUX_DIR" 2>/dev/null; chmod 700 "$SSH_MUX_DIR" 2>/dev/null
+_peer_transport_opts() {
+    local mode=${OMNITUN_SSH_MUX:-auto}
+    if [[ $mode == auto ]]; then
+        mode=1
+        if [[ -f "$PEER_DIR/$1.no-mux" ]]; then mode=0; fi
+    fi
+    SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
+    case "$mode" in
+        0) SSH_OPTS+=(-o ControlMaster=no -o ControlPath=none -o ControlPersist=no) ;;
+        1) if [[ ! -d "$SSH_MUX_DIR" ]]; then (umask 077; mkdir -p "$SSH_MUX_DIR") || return 1; fi
+           [[ ! -L "$SSH_MUX_DIR" && -O "$SSH_MUX_DIR" ]] || return 1
+           chmod 700 "$SSH_MUX_DIR" || return 1
+           SSH_OPTS+=(-o ControlMaster=auto -o "ControlPath=$SSH_MUX_DIR/%r@%h:%p" -o ControlPersist=180) ;;
+        *) warn "OMNITUN_SSH_MUX must be auto, 0 or 1" >&2; return 1 ;;
+    esac
+    SSH_MUX_ENABLED=$mode
+}
 # Drop the shared connection - call before a long idle or at the end of a run so
 # no authenticated socket is left lying around.
 peer_ssh_close() {
+    _peer_transport_opts "$1" || return 1
+    [[ $SSH_MUX_ENABLED == 1 ]] || return 0
     local h="$1"; _peer_creds "$h"; _port_opts
     ssh "${SSH_OPTS[@]}" ${PORT_OPT_SSH[@]+"${PORT_OPT_SSH[@]}"} -O exit "$PEER_USER@$h" >/dev/null 2>&1 || true
 }
@@ -1417,11 +1433,13 @@ _proxy_opts() { PROXY_OPTS=(); [[ -n "${PEER_PROXY:-}" ]] || return 0
     fi
     return 0; }
 peer_ssh() { local h="$1"; shift; _peer_creds "$h"; _proxy_opts; _port_opts
+    _peer_transport_opts "$h" || return 1
     if [[ -n "$PEER_PASS" ]] && command -v sshpass >/dev/null; then
         sshpass -p "$PEER_PASS" ssh "${SSH_OPTS[@]}" ${PORT_OPT_SSH[@]+"${PORT_OPT_SSH[@]}"} ${PROXY_OPTS[@]+"${PROXY_OPTS[@]}"} "$PEER_USER@$h" "$@"
     else ssh "${SSH_OPTS[@]}" ${PORT_OPT_SSH[@]+"${PORT_OPT_SSH[@]}"} ${PROXY_OPTS[@]+"${PROXY_OPTS[@]}"} "$PEER_USER@$h" "$@"; fi
 }
 peer_scp_raw() { local h="$1" s="$2" d="$3"; _peer_creds "$h"; _proxy_opts; _port_opts
+    _peer_transport_opts "$h" || return 1
     if [[ -n "$PEER_PASS" ]] && command -v sshpass >/dev/null; then
         sshpass -p "$PEER_PASS" scp "${SSH_OPTS[@]}" ${PORT_OPT_SCP[@]+"${PORT_OPT_SCP[@]}"} ${PROXY_OPTS[@]+"${PROXY_OPTS[@]}"} "$s" "$PEER_USER@$h:$d"
     else scp "${SSH_OPTS[@]}" ${PORT_OPT_SCP[@]+"${PORT_OPT_SCP[@]}"} ${PROXY_OPTS[@]+"${PROXY_OPTS[@]}"} "$s" "$PEER_USER@$h:$d"; fi

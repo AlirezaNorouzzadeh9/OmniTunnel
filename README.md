@@ -200,6 +200,13 @@ port is whatever ssh itself resolves — including a `Host`/`Port` entry in
 `~/.ssh/config`. That matters, because an explicit `-p 22` would override such an
 entry and silently break a foreign box that is only reachable through it.
 
+**SSH connection sharing.** Run `OMNITUN_SSH_MUX=0 omnitunnel` to use a
+fresh SSH connection for each management command and SCP transfer. For a
+single peer, create an empty `/etc/omnitunnel/peers/<foreign_ip>.no-mux`
+file on the initiating server. Remove it to restore sharing. The default
+`auto` honors these files. Setting `OMNITUN_SSH_MUX=1` forces sharing.
+Independent connections add login overhead. Tunnel traffic is unaffected.
+
 **3. SOCKS5 proxy for provisioning.**
  If you already have a working SOCKS5 proxy
 on the Iran box, the auto setup can tunnel its SSH/SCP through it (as the
